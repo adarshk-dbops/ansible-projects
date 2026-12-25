@@ -12,3 +12,11 @@ projects/*/config.yml
 *.sso
 *.key
 *.zip
+
+# Local cloud credentials and SSH keys generated during setup
+.oci/
+.ssh/
+adb-wallet-deploy
+id_ed25519
+id_ecdsa
+id_rsa

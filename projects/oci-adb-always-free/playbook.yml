@@ -1,0 +1,343 @@
+---
+- name: Provision Always Free Autonomous Database and prepare its wallet
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - config.yml
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  tasks:
+    - name: Check inventory and configuration
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - (groups['application'] | default([]) | length) == 1
+          - oci_region is match('^[a-z]{2,}-[a-z]+-[0-9]+$')
+          - oci_compartment_id is match('^ocid1[.]compartment[.]') and 'replace' not in oci_compartment_id
+          - adb_db_name is match('^[A-Za-z][A-Za-z0-9]{0,29}$')
+          - adb_tns_alias is match('^[A-Za-z][A-Za-z0-9_]+$')
+          - (oci_secret_ids | length) == 4
+          - (oci_secret_ids.values() | unique | length) == 4
+          - (oci_secret_ids.values() | select('match', '^ocid1[.]vaultsecret[.]') | list | length) == 4
+          - (oci_secret_ids.values() | select('search', 'replace') | list | length) == 0
+          - "'tnsnames.ora' in app_wallet_files and 'ewallet.pem' in app_wallet_files"
+        fail_msg: Set the inventory and config.yml. Run this workflow without --check.
+
+    - name: Prepare database access and controller artifacts
+      block:
+        - name: Read current Vault secret bundles with the controller instance principal
+          oracle.oci.oci_secrets_secret_bundle_facts:
+            auth_type: instance_principal
+            region: "{{ oci_region }}"
+            secret_id: "{{ item.value }}"
+            stage: CURRENT
+          loop: "{{ oci_secret_ids | dict2items }}"
+          register: vault_bundles
+          no_log: true
+
+        - name: Decode the Vault secret values in memory
+          ansible.builtin.set_fact:
+            vault_values: >-
+              {{ vault_values | default({}) | combine({
+                item.item.key: item.secret_bundle.secret_bundle_content.content | b64decode
+              }) }}
+          loop: "{{ vault_bundles.results }}"
+          no_log: true
+
+        - name: List databases in the target compartment
+          oracle.oci.oci_database_autonomous_database_facts:
+            auth_type: instance_principal
+            region: "{{ oci_region }}"
+            compartment_id: "{{ oci_compartment_id }}"
+          register: listed_adbs
+
+        - name: Identify live resources with this database name
+          ansible.builtin.set_fact:
+            matching_adbs: >-
+              {{ listed_adbs.autonomous_databases
+                 | rejectattr('lifecycle_state', 'equalto', 'TERMINATED')
+                 | selectattr('db_name', 'match', '(?i)^' ~ adb_db_name ~ '$')
+                 | list }}
+
+        - name: Reject ambiguous or incompatible databases
+          ansible.builtin.assert:
+            that:
+              - matching_adbs | length <= 1
+              - >-
+                (matching_adbs | length == 0) or
+                (matching_adbs[0].is_free_tier | bool and
+                 matching_adbs[0].db_workload == 'OLTP' and
+                 not (matching_adbs[0].is_dedicated | default(false) | bool) and
+                 not (matching_adbs[0].private_endpoint_ip | default('', true)))
+            fail_msg: The database name must identify one Always Free public-endpoint ATP database or be unused.
+
+        - name: Create the Always Free database when absent
+          oracle.oci.oci_database_autonomous_database:
+            auth_type: instance_principal
+            region: "{{ oci_region }}"
+            compartment_id: "{{ oci_compartment_id }}"
+            db_name: "{{ adb_db_name }}"
+            display_name: "{{ adb_display_name }}"
+            db_workload: OLTP
+            is_free_tier: true
+            compute_model: ECPU
+            compute_count: 2
+            data_storage_size_in_gbs: 20
+            is_mtls_connection_required: true
+            admin_password: "{{ vault_values.admin_password }}"
+            state: present
+            wait: false
+            force_create: true
+          when: matching_adbs | length == 0
+          register: created_adb
+          no_log: true
+
+        - name: Record the target database OCID
+          ansible.builtin.set_fact:
+            adb_id: >-
+              {{ matching_adbs[0].id if matching_adbs | length
+                 else created_adb.autonomous_database.id }}
+
+        - name: Start an existing database if Always Free inactivity stopped it
+          oracle.oci.oci_database_autonomous_database_actions:
+            auth_type: instance_principal
+            region: "{{ oci_region }}"
+            autonomous_database_id: "{{ adb_id }}"
+            action: start
+            wait: false
+          when:
+            - matching_adbs | length == 1
+            - matching_adbs[0].lifecycle_state == 'STOPPED'
+
+        - name: Poll the database lifecycle state
+          oracle.oci.oci_database_autonomous_database_facts:
+            auth_type: instance_principal
+            region: "{{ oci_region }}"
+            autonomous_database_id: "{{ adb_id }}"
+          register: adb_status
+          until: >-
+            (not adb_status.failed | default(false)) and
+            (adb_status.autonomous_databases | length == 1) and
+            adb_status.autonomous_databases[0].lifecycle_state in
+            ['AVAILABLE', 'UNAVAILABLE', 'INACCESSIBLE', 'TERMINATING', 'TERMINATED']
+          retries: 80
+          delay: 15
+
+        - name: Verify Always Free, public endpoint and mTLS requirements
+          ansible.builtin.assert:
+            that:
+              - adb_status.autonomous_databases[0].lifecycle_state == 'AVAILABLE'
+              - adb_status.autonomous_databases[0].is_free_tier | bool
+              - adb_status.autonomous_databases[0].is_mtls_connection_required | bool
+              - not (adb_status.autonomous_databases[0].private_endpoint_ip | default('', true))
+            fail_msg: The target must be AVAILABLE, Always Free, on a public endpoint, and require mTLS.
+
+        - name: Create a private temporary controller directory on tmpfs
+          ansible.builtin.tempfile:
+            state: directory
+            path: /dev/shm
+            prefix: adb-wallet-
+          register: controller_stage
+
+        - name: Download a database-specific instance wallet
+          oracle.oci.oci_database_autonomous_database_actions:
+            auth_type: instance_principal
+            region: "{{ oci_region }}"
+            autonomous_database_id: "{{ adb_id }}"
+            action: generate_autonomous_database_wallet
+            generate_type: SINGLE
+            wallet_file: "{{ controller_stage.path }}/wallet.zip"
+            password: "{{ vault_values.wallet_password }}"
+          no_log: true
+
+        - name: Restrict the downloaded archive
+          ansible.builtin.file:
+            path: "{{ controller_stage.path }}/wallet.zip"
+            mode: '0600'
+
+        - name: Extract only the Thin driver files for controller-side SQL
+          ansible.builtin.unarchive:
+            src: "{{ controller_stage.path }}/wallet.zip"
+            dest: "{{ controller_stage.path }}"
+            remote_src: true
+            include:
+              - tnsnames.ora
+              - ewallet.pem
+            mode: '0600'
+          no_log: true
+
+        - name: Bootstrap the dedicated database login used for the smoke test
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_playbook_python }}"
+              - "{{ playbook_dir }}/files/wallet_sql.py"
+              - bootstrap
+              - "{{ controller_stage.path }}"
+              - "{{ adb_tns_alias }}"
+            stdin: >-
+              {{ {
+                'admin_password': vault_values.admin_password,
+                'wallet_password': vault_values.wallet_password,
+                'probe_password': vault_values.probe_password
+              } | to_json }}
+          register: probe_bootstrap
+          failed_when: false
+          changed_when: probe_bootstrap.stdout == 'BOOTSTRAPPED'
+          no_log: true
+
+        - name: Verify controller-side database bootstrap
+          ansible.builtin.assert:
+            that: probe_bootstrap.rc == 0
+            fail_msg: >-
+              Database login bootstrap failed
+              ({{ probe_bootstrap.stdout | regex_search('^(ORA-[0-9]{5}|DPY-[0-9]{4}|INVALID_WALLET|INVALID_PROBE_PASSWORD|SQL_CHECK_FAILED|CLIENT_ERROR)$') | default('no safe error code', true) }}).
+              Check the controller's TCP 1522 path, TNS alias, wallet password and ADMIN password.
+
+        - name: Stage the Vault SSH private key on the controller
+          ansible.builtin.copy:
+            content: "{{ vault_values.ssh_private_key | trim }}{{ '\n' }}"
+            dest: "{{ controller_stage.path }}/ssh_key"
+            mode: '0600'
+          no_log: true
+
+        - name: Mark this wallet as ready for deployment
+          ansible.builtin.set_fact:
+            wallet_ready: true
+      rescue:
+        - name: Remove controller artifacts after a preparation failure
+          ansible.builtin.file:
+            path: "{{ controller_stage.path }}"
+            state: absent
+          when: controller_stage is defined and controller_stage.path is defined
+
+        - name: Report the failed preparation step
+          ansible.builtin.fail:
+            msg: >-
+              Preparation failed at {{ ansible_failed_task.name }}.
+              {{ ansible_failed_result.msg
+                 if ansible_failed_task.action == 'ansible.builtin.assert'
+                 else 'See the failing task and the troubleshooting guide.' }}
+
+- name: Install and validate the wallet on the private application server
+  # Keep the controller in the play so Ansible reaches cleanup if the app host fails.
+  hosts: application:localhost
+  gather_facts: false
+  vars_files:
+    - config.yml
+  vars:
+    controller_run: "{{ hostvars['localhost'] }}"
+    ansible_ssh_private_key_file: "{{ controller_run.controller_stage.path }}/ssh_key"
+  tasks:
+    - name: Deploy the wallet on the application host
+      when: inventory_hostname in groups['application']
+      block:
+        - name: Ensure controller preparation succeeded
+          ansible.builtin.assert:
+            that: controller_run.wallet_ready | default(false) | bool
+            fail_msg: The controller did not prepare a wallet.
+
+        - name: Verify that SSH authentication and the managed Python work
+          ansible.builtin.ping:
+
+        - name: Create the private wallet directory
+          ansible.builtin.file:
+            path: "{{ app_wallet_root }}"
+            state: directory
+            mode: '0700'
+
+        - name: Install into a new release and activate after SQL validation
+          block:
+            - name: Create the next wallet release
+              ansible.builtin.tempfile:
+                path: "{{ app_wallet_root }}"
+                state: directory
+                prefix: release-
+              register: app_release
+
+            - name: Transfer the wallet archive over SSH
+              ansible.builtin.copy:
+                src: "{{ controller_run.controller_stage.path }}/wallet.zip"
+                dest: "{{ app_release.path }}/.wallet.zip"
+                mode: '0600'
+              no_log: true
+
+            - name: Extract selected wallet files with owner-only permissions
+              ansible.builtin.unarchive:
+                src: "{{ app_release.path }}/.wallet.zip"
+                dest: "{{ app_release.path }}"
+                remote_src: true
+                include: "{{ app_wallet_files }}"
+                mode: '0600'
+              no_log: true
+
+            - name: Remove the transferred archive
+              ansible.builtin.file:
+                path: "{{ app_release.path }}/.wallet.zip"
+                state: absent
+
+            - name: Run the mTLS SQL check from the application server
+              ansible.builtin.command:
+                argv:
+                  - "{{ app_oracledb_python }}"
+                  - '-c'
+                  - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/files/wallet_sql.py') }}"
+                  - check
+                  - "{{ app_release.path }}"
+                  - "{{ adb_tns_alias }}"
+                stdin: >-
+                  {{ {
+                    'wallet_password': controller_run.vault_values.wallet_password,
+                    'probe_password': controller_run.vault_values.probe_password
+                  } | to_json }}
+              register: app_wallet_check
+              failed_when: false
+              changed_when: false
+              no_log: true
+
+            - name: Verify the application can log in over TCPS
+              ansible.builtin.assert:
+                that:
+                  - app_wallet_check.rc == 0
+                  - app_wallet_check.stdout == 'OK'
+                fail_msg: >-
+                  Application mTLS SQL check failed
+                  ({{ app_wallet_check.stdout | regex_search('^(ORA-[0-9]{5}|DPY-[0-9]{4}|INVALID_WALLET|SQL_CHECK_FAILED|CLIENT_ERROR)$') | default('no safe error code', true) }}).
+                  The active wallet was not changed.
+
+            - name: Point the application at the validated wallet release
+              ansible.builtin.file:
+                src: "{{ app_release.path }}"
+                path: "{{ app_wallet_root }}/current"
+                state: link
+                follow: false
+              register: wallet_activation
+
+            - name: Report the validated wallet path
+              ansible.builtin.debug:
+                msg: >-
+                  SQL over TCPS passed for {{ adb_tns_alias }}.
+                  The active wallet directory is {{ app_wallet_root }}/current.
+          always:
+            - name: Discard a release that did not pass installation and validation
+              ansible.builtin.file:
+                path: "{{ app_release.path }}"
+                state: absent
+              when:
+                - app_release is defined and app_release.path is defined
+                - wallet_activation is not defined or wallet_activation is failed or wallet_activation is skipped
+
+- name: Remove temporary controller wallet and SSH key files
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  tasks:
+    - name: Remove the controller's temporary directory
+      ansible.builtin.file:
+        path: "{{ controller_stage.path }}"
+        state: absent
+      when:
+        - controller_stage is defined
+        - controller_stage.path is defined

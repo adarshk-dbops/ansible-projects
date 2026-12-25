@@ -1,0 +1,22 @@
+---
+oci_region: ap-mumbai-1
+oci_compartment_id: ocid1.compartment.oc1..replace_with_workload_compartment_ocid
+
+adb_db_name: FREEATP
+adb_display_name: FreeATP
+adb_tns_alias: freeatp_low
+
+oci_secret_ids:
+  ssh_private_key: ocid1.vaultsecret.oc1..replace_with_ssh_secret_ocid
+  admin_password: ocid1.vaultsecret.oc1..replace_with_admin_secret_ocid
+  wallet_password: ocid1.vaultsecret.oc1..replace_with_wallet_password_secret_ocid
+  probe_password: ocid1.vaultsecret.oc1..replace_with_probe_password_secret_ocid
+
+app_wallet_root: /home/adbapp/.local/share/adb-wallets/freeatp
+app_oracledb_python: /home/adbapp/.venv-adb/bin/python
+
+# The Thin client needs these two files. Add OCI-generated wallet entries
+# here if another client needs them, then configure that client's wallet path.
+app_wallet_files:
+  - tnsnames.ora
+  - ewallet.pem

@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.retry
+.env
+.env.*
+projects/*/inventory.yml
+projects/*/config.yml
+*.pem
+*.p12
+*.jks
+*.sso
+*.key
+*.zip
